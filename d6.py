@@ -1182,8 +1182,14 @@ def load_data():
 # ─────────────────────────────────────────────
 @st.cache_data(ttl=900, show_spinner="Loading Inward/Outward data…")
 def load_inward_outward_data():
-    """Fetch the Inward & Outward report (Date_field, Party_Name, Inward, Outward)
-    the same way load_data() fetches the production report."""
+    """Fetch the Inward & Outward report (Date_field, Party_Name, Inward, Outward,
+    Inward_Meter, Outward_Meter) the same way load_data() fetches the production
+    report.
+
+    IMPORTANT — per client decision: KG and Meter are kept as two completely
+    separate figures everywhere downstream. There is NO conversion between them
+    (no GSM/ratio-based estimate) — a meter entry is never added into a kg total
+    or vice versa. Each unit gets its own independent total in the dashboard."""
     cfg   = st.secrets["zoho_creator"]
     owner = cfg["account_owner"]
     app   = cfg["app_name"]
@@ -1209,16 +1215,23 @@ def load_inward_outward_data():
             break
         start += limit
 
+    empty_cols = ["Date", "Party Name", "Inward", "Outward", "Inward (Mtr)", "Outward (Mtr)"]
     if not all_records:
-        return pd.DataFrame(columns=["Date", "Party Name", "Inward", "Outward"])
+        return pd.DataFrame(columns=empty_cols)
 
     rows = []
     for rec in all_records:
         rows.append({
-            "Date":       dv(rec.get("Date_field")),
-            "Party Name": dv(rec.get("Party_Name")),
-            "Inward":     _to_num(dv(rec.get("Inward"))),
-            "Outward":    _to_num(dv(rec.get("Outward"))),
+            "Date":          dv(rec.get("Date_field")),
+            "Party Name":    dv(rec.get("Party_Name")),
+            "Inward":        _to_num(dv(rec.get("Inward"))),
+            "Outward":       _to_num(dv(rec.get("Outward"))),
+            # Separate Meter fields (added to the Zoho form alongside the
+            # original KG fields) — field link names confirmed live:
+            # Inward_Meter / Outward_Meter. Kept as their own columns, never
+            # merged into the KG figures above.
+            "Inward (Mtr)":  _to_num(dv(rec.get("Inward_Meter"))),
+            "Outward (Mtr)": _to_num(dv(rec.get("Outward_Meter"))),
         })
     df = pd.DataFrame(rows)
     df["Date"] = parse_dates(df["Date"])
@@ -1405,16 +1418,31 @@ def render_inward_outward_view():
     months = sorted(io_df["Date"].dt.to_period("M").unique(), reverse=True)
     month_labels = {m: m.strftime("%B %Y") for m in months}
 
-    c1, c2 = st.columns([2, 2])
+    c1, c2, c3 = st.columns([2, 2, 2])
     with c1:
         sel_month = st.selectbox("Month", months, format_func=lambda m: month_labels[m])
     with c2:
+        # Unit is picked FIRST and kept fully separate from Inward/Outward below —
+        # per client: KG and Meter are two independent figures, never combined
+        # or converted into one another anywhere in this report.
+        unit_choice = st.radio("Unit", ["KG", "Meter"], horizontal=True)
+    with c3:
         show_choice = st.radio("Show", ["Inward", "Outward", "Both"], horizontal=True)
 
     month_start = sel_month.to_timestamp()
     month_end = month_start + pd.offsets.MonthEnd(0)
 
-    value_cols = ["Inward", "Outward"] if show_choice == "Both" else [show_choice]
+    # Map the (Unit, Inward/Outward) choice to the matching column in io_df.
+    # KG uses the original "Inward"/"Outward" columns; Meter uses the separate
+    # "Inward (Mtr)"/"Outward (Mtr)" columns — the two are never summed together.
+    col_for = {
+        ("KG", "Inward"):    "Inward",
+        ("KG", "Outward"):   "Outward",
+        ("Meter", "Inward"): "Inward (Mtr)",
+        ("Meter", "Outward"):"Outward (Mtr)",
+    }
+    shows = ["Inward", "Outward"] if show_choice == "Both" else [show_choice]
+    value_cols = [col_for[(unit_choice, s)] for s in shows]
 
     for value_col in value_cols:
         pivot, parties, totals, avg_per_day = build_stock_pivot(
@@ -1423,19 +1451,21 @@ def render_inward_outward_view():
         if pivot.empty:
             st.info(f"No {value_col} data for this month."); continue
 
+        unit_suffix = "kg" if unit_choice == "KG" else "metres"
         section_header("📦", f"Stock {value_col} — {month_labels[sel_month]}",
-                        "Date × Party, matching the client's sheet format")
+                        f"Date × Party, in {unit_suffix} — matching the client's sheet format")
         render_inward_outward_html(pivot, parties, totals, avg_per_day)
 
         xlsx_bytes = build_stock_excel(pivot, parties, totals, avg_per_day,
                                         month_labels[sel_month], value_label=value_col)
+        safe_name = re.sub(r"[^a-z0-9]+", "_", value_col.lower()).strip("_")
         st.download_button(
             f"⬇️ Download {value_col} as Excel",
             data=xlsx_bytes,
-            file_name=f"stock_{value_col.lower()}_{sel_month.strftime('%Y_%m')}.xlsx",
+            file_name=f"stock_{safe_name}_{sel_month.strftime('%Y_%m')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
-            key=f"dl_{value_col}",
+            key=f"dl_{safe_name}",
         )
         if len(value_cols) > 1:
             st.divider()
