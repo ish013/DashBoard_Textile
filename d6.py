@@ -1252,6 +1252,12 @@ def build_stock_pivot(io_df, month_start, month_end, value_col="Inward", avg_mod
     pivot = pivot.reindex(full_days, fill_value=0)
 
     party_totals = pivot.sum(axis=0).sort_values(ascending=False)
+    # Zoho keeps a row for every party for every day (mostly zeros), and a
+    # party may only use one unit (KG or Meter). Show only parties that have
+    # a non-zero total for THIS column, so the table isn't padded with empty columns.
+    party_totals = party_totals[party_totals > 0]
+    if party_totals.empty:
+        return pd.DataFrame(), [], pd.Series(dtype=float), pd.Series(dtype=float)
     parties = list(party_totals.index)
     pivot = pivot[parties]
 
