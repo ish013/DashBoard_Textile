@@ -1709,6 +1709,89 @@ def _norm_key(s):
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
 
 
+# ─────────────────────────────────────────────
+# METER READINGS → UNITS  (Overall form)
+# From FACTORY_READINGS_FROM onwards, staff enter the cumulative METER READING in
+# each machine's "Unit" field in Zoho (only the display label was changed to
+# "Reading" — link names like Stenmech_Unit are unchanged). Before that date the
+# same fields already hold daily units, so they are left exactly as they are.
+#
+#   Unit (day) = this entry's reading − the previous entry's reading
+#
+# Same rules as the Electrical tab:
+#   • a reading of 0 / blank = "not entered that day" (never diffed)
+#   • a skipped day leaves that day blank, and the next entry absorbs the gap
+#   • a negative difference (typo / meter reset) is blanked, not shown
+#   • the very first reading day has no previous reading, so its unit is blank
+# Override the start date in secrets.toml:  factory_readings_from = "2026-12-08"
+# ─────────────────────────────────────────────
+FACTORY_READINGS_FROM_DEFAULT = "2026-12-08"
+
+# unit field -> hours field used for its "per hour avg" (None = no per-hour column)
+FACTORY_READING_FIELDS = {
+    "boiler_elec_unit":  "boiler_hour",
+    "dyeing_a_unit":     None,
+    "dyeing_b_unit":     None,
+    "electrical_unit":   "thermopack_hour",
+    "stenmech_unit":     "stenmech_hours",
+    "lucy_unit":         "lucy_hours",
+    "harish_unit":       "harish_hours",
+    "compressor_unit":   "compressor_hour",
+    "summersible_unit":  "summersible_hour",
+}
+# unit field -> its per-hour-average field (recomputed here = unit ÷ hours,
+# because Zoho's own formula would divide a READING by hours after cut-over)
+FACTORY_PER_HOUR_FIELDS = {
+    "boiler_elec_unit": "boiler_elec_per_hour_avg",
+    "electrical_unit":  "electrical_per_hour_avg",
+    "stenmech_unit":    "stenmech_per_hour_avg",
+    "lucy_unit":        "lucy_avg_per_hour",
+    "harish_unit":      "harish_per_hour_avg",
+    "compressor_unit":  "compressor_per_hour_avg",
+    "summersible_unit": "summersible_per_hour_avg",
+}
+
+
+def _convert_factory_readings_to_units(df):
+    """Turn post-cut-over meter readings into daily units, and recompute every
+    per-hour-average column as unit ÷ hours. Returns (df, info)."""
+    info = {"cutover": None, "negative_blanked": {}}
+    if df.empty or "Date" not in df.columns:
+        return df, info
+    try:
+        cut_str = st.secrets["zoho_creator"].get("factory_readings_from", FACTORY_READINGS_FROM_DEFAULT)
+    except Exception:
+        cut_str = FACTORY_READINGS_FROM_DEFAULT
+    cutover = pd.Timestamp(cut_str)
+    info["cutover"] = cutover.strftime("%d-%b-%Y")
+
+    df = (df.dropna(subset=["Date"]).sort_values("Date")
+            .drop_duplicates(subset="Date", keep="last").reset_index(drop=True))
+    after = df["Date"] >= cutover
+
+    for ukey, hkey in FACTORY_READING_FIELDS.items():
+        if ukey not in df.columns:
+            continue
+        vals = pd.to_numeric(df[ukey], errors="coerce")
+        df[ukey + "__reading"] = vals.where(after)          # keep the raw reading for reference
+        readings = vals.where(after & (vals > 0)).dropna()  # only real readings after cut-over
+        diff = readings.diff()
+        info["negative_blanked"][ukey] = int((diff < 0).sum())
+        diff = diff.where(diff >= 0)
+        units = diff.reindex(df.index)                       # skipped / first days stay blank
+        df[ukey] = vals.where(~after, units)                 # before cut-over: unchanged units
+
+        ph = FACTORY_PER_HOUR_FIELDS.get(ukey)
+        if ph and hkey and hkey in df.columns:
+            hrs = pd.to_numeric(df[hkey], errors="coerce")
+            u = pd.to_numeric(df[ukey], errors="coerce")
+            ok = (hrs > 0) & u.notna()
+            df[ph] = None
+            df.loc[ok, ph] = (u[ok] / hrs[ok]).round(2)
+            df[ph] = pd.to_numeric(df[ph], errors="coerce")
+    return df, info
+
+
 @st.cache_data(ttl=900, show_spinner="Loading Factory Sheet data…")
 def load_factory_sheet_data():
     """Fetch the Factory Sheet report (Boiler/Dyeing/Stenter/Compressor/
@@ -1792,7 +1875,9 @@ def load_factory_sheet_data():
 
     df = pd.DataFrame(rows)
     df["Date"] = parse_dates(df["Date"])
-    diag = {"error": None, "raw_fields": raw_keys, "unresolved": unresolved, "records": len(all_records)}
+    df, reading_info = _convert_factory_readings_to_units(df)
+    diag = {"error": None, "raw_fields": raw_keys, "unresolved": unresolved, "records": len(all_records),
+            "readings": reading_info}
     return df, diag
 
 
@@ -2234,6 +2319,16 @@ def render_factory_sheet_view():
     fdf = fdf.dropna(subset=["Date"])
     if fdf.empty:
         st.info("No dated records in the Factory Sheet report."); return
+
+    _rinfo = fdiag.get("readings", {}) or {}
+    if _rinfo.get("cutover"):
+        st.caption(f"⚡ From {_rinfo['cutover']}, machine UNIT = today's meter reading − previous reading "
+                   f"(Zoho now stores readings). Earlier dates show the units as entered. "
+                   f"PER HOUR AVG = unit ÷ hours.")
+        _neg = {k: v for k, v in _rinfo.get("negative_blanked", {}).items() if v}
+        if _neg:
+            st.warning("⚠️ Some readings were lower than the previous day (typo or meter reset) and were left blank: "
+                       + ", ".join(f"{k.replace('_unit','').replace('_',' ').title()} ({v})" for k, v in _neg.items()))
 
     months = sorted(fdf["Date"].dt.to_period("M").unique(), reverse=True)
     month_labels = {m: m.strftime("%B %Y") for m in months}
