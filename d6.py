@@ -1716,16 +1716,18 @@ def _norm_key(s):
 # "Reading" — link names like Stenmech_Unit are unchanged). Before that date the
 # same fields already hold daily units, so they are left exactly as they are.
 #
-#   Unit (day) = this entry's reading − the previous entry's reading
+#   Unit (day D) = NEXT entry's reading − day D's reading
+#   (the reading entered on 9 Dec minus the one on 8 Dec = units used ON 8 Dec)
 #
 # Same rules as the Electrical tab:
 #   • a reading of 0 / blank = "not entered that day" (never diffed)
-#   • a skipped day leaves that day blank, and the next entry absorbs the gap
+#   • a skipped day leaves that day blank, and the entry before it absorbs the gap
 #   • a negative difference (typo / meter reset) is blanked, not shown
-#   • the very first reading day has no previous reading, so its unit is blank
-# Override the start date in secrets.toml:  factory_readings_from = "2026-12-08"
+#   • the LATEST reading day has no next reading yet, so its unit stays blank
+#     until the next day's reading is entered
+# Override the start date in secrets.toml:  factory_readings_from = "2026-12-07"
 # ─────────────────────────────────────────────
-FACTORY_READINGS_FROM_DEFAULT = "2026-12-08"
+FACTORY_READINGS_FROM_DEFAULT = "2026-12-07"
 
 # unit field -> hours field used for its "per hour avg" (None = no per-hour column)
 FACTORY_READING_FIELDS = {
@@ -1775,7 +1777,7 @@ def _convert_factory_readings_to_units(df):
         vals = pd.to_numeric(df[ukey], errors="coerce")
         df[ukey + "__reading"] = vals.where(after)          # keep the raw reading for reference
         readings = vals.where(after & (vals > 0)).dropna()  # only real readings after cut-over
-        diff = readings.diff()
+        diff = readings.shift(-1) - readings              # next reading − this reading → this day's units
         info["negative_blanked"][ukey] = int((diff < 0).sum())
         diff = diff.where(diff >= 0)
         units = diff.reindex(df.index)                       # skipped / first days stay blank
@@ -2322,8 +2324,8 @@ def render_factory_sheet_view():
 
     _rinfo = fdiag.get("readings", {}) or {}
     if _rinfo.get("cutover"):
-        st.caption(f"⚡ From {_rinfo['cutover']}, machine UNIT = today's meter reading − previous reading "
-                   f"(Zoho now stores readings). Earlier dates show the units as entered. "
+        st.caption(f"⚡ From {_rinfo['cutover']}, a day's machine UNIT = next day's meter reading − that day's reading "
+                   f"(Zoho now stores readings; the latest day stays blank until the next reading is entered). Earlier dates show the units as entered. "
                    f"PER HOUR AVG = unit ÷ hours.")
         _neg = {k: v for k, v in _rinfo.get("negative_blanked", {}).items() if v}
         if _neg:
