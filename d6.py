@@ -2198,7 +2198,10 @@ def build_electrical_grid(edf, month_start, month_end):
         # a typo or meter reset — blank it rather than show a bogus negative.
         valid = pd.to_numeric(edf[rcol], errors="coerce")
         valid = valid[valid > 0]
-        unit = valid.diff()
+        # a day's Unit = NEXT reading − that day's reading (e.g. 2 Dec reading −
+        # 1 Dec reading = units used ON 1 Dec). The latest day stays blank until
+        # the next reading is entered; a skipped day is absorbed by the day before.
+        unit = valid.shift(-1) - valid
         unit = unit.where(unit >= 0)
         edf[ucol] = unit.reindex(edf.index)
 
@@ -2290,6 +2293,9 @@ def render_electrical_view():
     render_factory_group_html(grid, totals)
 
     xlsx_bytes = build_factory_excel({"Electrical": (grid, totals)}, month_labels[sel_month])
+    st.caption("⚡ A day's UNIT = next day's meter reading − that day's reading. "
+               "The latest day stays blank until the next reading is entered.")
+
     st.download_button(
         "⬇️ Download Electrical as Excel",
         data=xlsx_bytes,
