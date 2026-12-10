@@ -2080,6 +2080,7 @@ def build_factory_excel(grids_dict, month_label):
 
 ELECTRICAL_GROUP_KEY = "electrical"
 LS_MULTIPLIER = 5   # LS meter units = (next reading − this reading) × 5
+SOLAR_UNITS_FROM = "2026-12-01"   # from this date the Solar field holds daily units, not a meter reading
 ELECTRICAL_GROUP_TITLE = "⚡ Electrical"
 
 # Verified exact Zoho API link names (confirmed live against "Electrical_Report" on 2026-11-11).
@@ -2206,7 +2207,15 @@ def build_electrical_grid(edf, month_start, month_end):
         unit = unit.where(unit >= 0)
         if rcol == "ls_reading":
             unit = unit * LS_MULTIPLIER          # LS meter has a multiplying factor of 5 (confirmed by staff)
-        edf[ucol] = unit.reindex(edf.index)
+        unit = unit.reindex(edf.index)
+        if rcol == "solar_reading":
+            # From SOLAR_UNITS_FROM staff enter the DAY'S solar units in this field (label renamed
+            # to "Solar Unit"), not a meter reading – so show the value as entered, no subtraction.
+            raw = pd.to_numeric(edf[rcol], errors="coerce")
+            after = edf["Date"] >= pd.Timestamp(SOLAR_UNITS_FROM)
+            unit = unit.where(~after, raw.where(after))
+            unit = unit.where(~(edf["Date"] == pd.Timestamp(SOLAR_UNITS_FROM) - pd.Timedelta(days=1)))  # last reading day has no next reading
+        edf[ucol] = unit
 
     days_in_month = (month_end - month_start).days + 1
     scope = edf[(edf["Date"] >= month_start) & (edf["Date"] <= month_end)].copy()
