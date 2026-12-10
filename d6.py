@@ -2079,6 +2079,7 @@ def build_factory_excel(grids_dict, month_label):
 # ═══════════════════════════════════════════════════════════
 
 ELECTRICAL_GROUP_KEY = "electrical"
+LS_MULTIPLIER = 5   # LS meter units = (next reading − this reading) × 5
 ELECTRICAL_GROUP_TITLE = "⚡ Electrical"
 
 # Verified exact Zoho API link names (confirmed live against "Electrical_Report" on 2026-11-11).
@@ -2203,6 +2204,8 @@ def build_electrical_grid(edf, month_start, month_end):
         # the next reading is entered; a skipped day is absorbed by the day before.
         unit = valid.shift(-1) - valid
         unit = unit.where(unit >= 0)
+        if rcol == "ls_reading":
+            unit = unit * LS_MULTIPLIER          # LS meter has a multiplying factor of 5 (confirmed by staff)
         edf[ucol] = unit.reindex(edf.index)
 
     days_in_month = (month_end - month_start).days + 1
@@ -2293,7 +2296,7 @@ def render_electrical_view():
     render_factory_group_html(grid, totals)
 
     xlsx_bytes = build_factory_excel({"Electrical": (grid, totals)}, month_labels[sel_month])
-    st.caption("⚡ A day's UNIT = next day's meter reading − that day's reading. "
+    st.caption("⚡ A day's UNIT = next day's meter reading − that day's reading (LS meter × 5). "
                "The latest day stays blank until the next reading is entered.")
 
     st.download_button(
