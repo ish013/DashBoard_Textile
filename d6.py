@@ -2081,6 +2081,10 @@ def build_factory_excel(grids_dict, month_label):
 ELECTRICAL_GROUP_KEY = "electrical"
 LS_MULTIPLIER = 5   # LS meter units = (next reading − this reading) × 5
 SOLAR_UNITS_FROM = "2026-12-01"   # from this date the Solar field holds daily units, not a meter reading
+# Drain water is now entered in the OVERALL form (moved from Electrical on 10-Dec-2026;
+# all old values were copied across). Before DRAIN_READINGS_FROM the values are the
+# day's water as entered; from that date they are meter readings (unit = next − this).
+DRAIN_READINGS_FROM = "2026-11-02"
 ELECTRICAL_GROUP_TITLE = "⚡ Electrical"
 
 # Verified exact Zoho API link names (confirmed live against "Electrical_Report" on 2026-11-11).
@@ -2091,7 +2095,6 @@ ELECTRICAL_FIELD_LINKNAMES = {
     "mdi": "MDI",
     "colony_reading": "Colony_Reading",
     "solar_reading": "Solar_Reading",
-    "drain_water_reading": "Drain_Water_Reading",
 }
 # Human labels, used only as a fuzzy-match fallback if a verified link name
 # above isn't found in what Zoho actually returns (schema drift safety net).
@@ -2102,8 +2105,39 @@ ELECTRICAL_FIELD_LABELS = {
     "mdi": "MDI",
     "colony_reading": "Colony Reading",
     "solar_reading": "Solar Reading",
-    "drain_water_reading": "Drain Water Reading",
 }
+
+
+def _load_overall_drain_water(owner, app, token):
+    """Drain water now lives in the Overall form (Overall_Report → Drain_Water_Reading).
+    Returns a DataFrame [Date, drain_water_reading] — one row per Overall record."""
+    report = st.secrets["zoho_creator"].get("factory_report_name", "Overall_Report")
+    url = f"https://creator.zoho.in/api/v2/{owner}/{app}/report/{report}"
+    headers = {"Authorization": f"Zoho-oauthtoken {token}"}
+    rows, start, limit = [], 0, 200
+    try:
+        while True:
+            resp = requests.get(url, headers=headers,
+                                params={"from": start, "limit": limit, "field_config": "all"},
+                                timeout=20)
+            if resp.status_code != 200:
+                break
+            recs = resp.json().get("data", [])
+            for rec in recs:
+                val = _to_num(dv(rec.get("Drain_Water_Reading")))
+                rows.append({"Date": dv(rec.get("Date_field")),
+                             "drain_water_reading": val if val > 0 else None})
+            if len(recs) < limit:
+                break
+            start += limit
+    except Exception:
+        pass
+    df = pd.DataFrame(rows, columns=["Date", "drain_water_reading"])
+    if len(df):
+        df["Date"] = parse_dates(df["Date"])
+        df = (df.dropna(subset=["Date"]).sort_values("Date")
+                .drop_duplicates(subset="Date", keep="last"))
+    return df
 
 
 @st.cache_data(ttl=900, show_spinner="Loading Electrical data…")
@@ -2173,6 +2207,10 @@ def load_electrical_data():
 
     df = pd.DataFrame(rows)
     df["Date"] = parse_dates(df["Date"])
+    # Drain water comes from the Overall form now, not Electrical.
+    drain = _load_overall_drain_water(owner, app, token)
+    df = df.dropna(subset=["Date"]).sort_values("Date").drop_duplicates(subset="Date", keep="last")
+    df = df.merge(drain, on="Date", how="outer") if len(drain) else df.assign(drain_water_reading=None)
     return df, {"error": None, "records": len(all_records)}
 
 
@@ -2215,6 +2253,12 @@ def build_electrical_grid(edf, month_start, month_end):
             after = edf["Date"] >= pd.Timestamp(SOLAR_UNITS_FROM)
             unit = unit.where(~after, raw.where(after))
             unit = unit.where(~(edf["Date"] == pd.Timestamp(SOLAR_UNITS_FROM) - pd.Timedelta(days=1)))  # last reading day has no next reading
+        if rcol == "drain_water_reading":
+            # Before DRAIN_READINGS_FROM the field held the day's water (show as entered);
+            # from that date it is a meter reading (next − this, computed above).
+            raw = pd.to_numeric(edf[rcol], errors="coerce")
+            before = edf["Date"] < pd.Timestamp(DRAIN_READINGS_FROM)
+            unit = unit.where(~before, raw.where(before))
         edf[ucol] = unit
 
     days_in_month = (month_end - month_start).days + 1
@@ -2268,7 +2312,7 @@ def _electrical_total_row(grid, kinds):
 
 
 def render_electrical_view():
-    section_header("⚡", "Electrical", "LS Meter · LS Energy Meter · MDI · Colony · Solar · Drain Water — day-wise, from Zoho")
+    section_header("⚡", "Electrical", "LS Meter · LS Energy Meter · MDI · Colony · Solar — day-wise, from Zoho · Drain Water from the Overall form")
 
     edf, ediag = load_electrical_data()
     if ediag.get("error"):
