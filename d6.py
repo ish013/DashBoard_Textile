@@ -955,9 +955,12 @@ def _apply_scd2_rate_corrections(df, df_chem, df_dye):
     return df, df_chem, df_dye
 
 
-# @st.cache_data(ttl=AUTO_REFRESH_SEC, show_spinner="Loading production data…")
-# def load_data():
-@st.cache_data(show_spinner="Loading production data…")
+# Production data is re-read from Zoho every 15 minutes (PRODUCTION_REFRESH_SEC), so
+# edits/deletes made in Zoho (e.g. a duplicate lot removed) show up without a restart.
+# The 🔄 Refresh button at the top still reloads everything immediately.
+PRODUCTION_REFRESH_SEC = 900  # 15 minutes
+
+@st.cache_data(ttl=PRODUCTION_REFRESH_SEC, show_spinner="Loading production data…")
 def load_data():
     cfg          = st.secrets["zoho_creator"]
     owner        = cfg["account_owner"]      # e.g. fibernomad
@@ -970,20 +973,38 @@ def load_data():
     # field_config=all returns detail-layout fields (needed so sub-forms aren't collapsed)
     detail_cap = int(cfg.get("detail_fetch_cap", 1500))
 
-    all_records = []
-    start_index = 0
-    limit       = 200
-    while True:
-        resp = requests.get(base_url, headers=headers,
-                            params={"from": start_index, "limit": limit, "field_config": "all"}, timeout=20)
-        resp.raise_for_status()
-        records = resp.json().get("data", [])
-        if not records:
+    # Zoho returns records in pages of 200. If a record is edited while the pages are being
+    # read, the order shifts and the same record can come back on two pages (one lot shown
+    # twice) while another is skipped. So: read all pages, and if any record ID repeats,
+    # read everything again (up to 3 tries). Finally keep each record ID only once.
+    def _fetch_all_pages():
+        recs, start_index, limit = [], 0, 200
+        while True:
+            resp = requests.get(base_url, headers=headers,
+                                params={"from": start_index, "limit": limit, "field_config": "all"}, timeout=20)
+            resp.raise_for_status()
+            records = resp.json().get("data", [])
+            if not records:
+                break
+            recs.extend(records)
+            if len(records) < limit:
+                break
+            start_index += limit
+        return recs
+
+    for _attempt in range(3):
+        all_records = _fetch_all_pages()
+        _ids = [r.get("ID") for r in all_records]
+        if len(_ids) == len(set(_ids)):
             break
-        all_records.extend(records)
-        if len(records) < limit:
-            break
-        start_index += limit
+    _seen, _unique = set(), []
+    for r in all_records:
+        rid = r.get("ID")
+        if rid is not None and rid in _seen:
+            continue
+        _seen.add(rid)
+        _unique.append(r)
+    all_records = _unique
 
     if not all_records:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), datetime.now(), 0, {}
@@ -3974,5 +3995,5 @@ cost_foot = f" · {fmt_cur(df['Total Cost'].sum())} cost" if HAS_COST else ""
 st.markdown(f"""<div style="text-align:center;margin-top:32px;color:#9ca3af;font-size:.8rem;border-top:1px solid #e8ecf2;padding-top:16px;">
   🎨 Dyeing Operations Dashboard · {min_d} – {max_d} ·
   {fmt_in(len(df))} lots · {fmt_in(int(df['MTRS'].sum()))} metres · {fmt_in(int(df['Weight'].sum()))} kg{cost_foot} ·
-  <span style="color:#16a34a;">● Live</span> · Zoho Creator · Refreshes every {AUTO_REFRESH_SEC}s
+  <span style="color:#16a34a;">● Live</span> · Zoho Creator · Refreshes every {PRODUCTION_REFRESH_SEC // 60} min (or click 🔄 Refresh)
 </div>""", unsafe_allow_html=True)
