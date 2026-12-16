@@ -1611,6 +1611,13 @@ FACTORY_REPORT_GROUPS = {
                 ("summersible_per_hour_avg", "PER HOUR AVG", "avg"),
                 ("summersible_total_ampere", "TOTAL AMPERE", "sum"),
             ]),
+            # Drain water meter (Overall form → Drain_Water_Reading). READING is the meter
+            # as entered; UNIT = next day's reading − that day's reading (see
+            # _add_drain_water_units). TOTAL row: closing reading / month's total units.
+            ("DRAIN WATER", [
+                ("drain_water_reading", "READING", "last"),
+                ("drain_water_unit", "UNIT", "sum"),
+            ]),
         ],
     },
 }
@@ -1665,6 +1672,7 @@ FACTORY_FIELD_LABELS.update({
     "summersible_unit": "Summersible Unit",
     "summersible_per_hour_avg": "Summersible Per Hour Avg",
     "summersible_total_ampere": "Summersible Total Ampere",
+    "drain_water_reading": "Drain Water Reading",
 })
 
 # Verified exact Zoho API link names — confirmed live against the "Overall_Report"
@@ -1723,6 +1731,7 @@ FACTORY_FIELD_LINKNAMES = {
     "summersible_unit": "Summersible_Unit",
     "summersible_per_hour_avg": "Summersible_Per_Hour_Avg",
     "summersible_total_ampere": "Summersible_Total_Ampere",
+    "drain_water_reading": "Drain_Water_Reading",
 }
 
 
@@ -1822,6 +1831,25 @@ def _convert_factory_readings_to_units(df):
     return df, info
 
 
+def _add_drain_water_units(df):
+    """Drain water (Overall form). Before DRAIN_READINGS_FROM the field held the day's
+    water as entered (shown as UNIT, no reading). From that date it is a meter reading:
+    UNIT (day D) = next entered reading − day D's reading; a 0/blank reading = not
+    entered; a reading lower than the one before is blanked; the latest day stays
+    blank until the next reading is entered."""
+    if "drain_water_reading" not in df.columns or df.empty:
+        return df
+    df = df.sort_values("Date").reset_index(drop=True)
+    vals = pd.to_numeric(df["drain_water_reading"], errors="coerce")
+    after = df["Date"] >= pd.Timestamp(DRAIN_READINGS_FROM)
+    readings = vals.where(after & (vals > 0)).dropna()
+    diff = readings.shift(-1) - readings
+    units = diff.where(diff >= 0).reindex(df.index)
+    df["drain_water_unit"] = vals.where(~after & (vals > 0)).where(~after, units)
+    df["drain_water_reading"] = vals.where(after & (vals > 0))
+    return df
+
+
 @st.cache_data(ttl=900, show_spinner="Loading Factory Sheet data…")
 def load_factory_sheet_data():
     """Fetch the Factory Sheet report (Boiler/Dyeing/Stenter/Compressor/
@@ -1906,6 +1934,7 @@ def load_factory_sheet_data():
     df = pd.DataFrame(rows)
     df["Date"] = parse_dates(df["Date"])
     df, reading_info = _convert_factory_readings_to_units(df)
+    df = _add_drain_water_units(df)
     diag = {"error": None, "raw_fields": raw_keys, "unresolved": unresolved, "records": len(all_records),
             "readings": reading_info}
     return df, diag
@@ -1945,6 +1974,9 @@ def _factory_total_row(grid, aggs):
     for c in grid.columns:
         if aggs[c] == "sum":
             out[c] = float(grid[c].sum())
+        elif aggs[c] == "last":            # cumulative meter reading → closing reading of the month
+            nz = grid[c][grid[c].fillna(0) != 0]
+            out[c] = float(nz.iloc[-1]) if len(nz) else None
         else:
             nz = grid[c][grid[c] != 0]
             out[c] = float(nz.mean()) if len(nz) else 0.0
