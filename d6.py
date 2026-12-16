@@ -1802,7 +1802,14 @@ def _convert_factory_readings_to_units(df):
         info["negative_blanked"][ukey] = int((diff < 0).sum())
         diff = diff.where(diff >= 0)
         units = diff.reindex(df.index)                       # skipped / first days stay blank
-        df[ukey] = vals.where(~after, units)                 # before cut-over: unchanged units
+        # Before cut-over the field holds daily units — but staff sometimes typed the meter's
+        # OPENING READING on the last day before cut-over (e.g. Stenmech 2,42,639 on 6 Dec).
+        # A day's units can never be anywhere near the meter reading itself, so a pre-cut-over
+        # value of at least half the first post-cut-over reading is a reading → shown blank.
+        pre = vals.where(~after)
+        if not readings.empty:
+            pre = pre.where(~(pre >= readings.iloc[0] * 0.5))
+        df[ukey] = pre.where(~after, units)                  # before cut-over: units as entered
 
         ph = FACTORY_PER_HOUR_FIELDS.get(ukey)
         if ph and hkey and hkey in df.columns:
